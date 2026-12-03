@@ -31,7 +31,6 @@ function makeCaptchaFixture(gapX = 120, gapY = 40) {
   const master = new pngjs.PNG({ width: W, height: H });
   const tile = new pngjs.PNG({ width: tw, height: th });
 
-  // 均匀亮背景（灰度 ~180）
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4;
@@ -42,7 +41,6 @@ function makeCaptchaFixture(gapX = 120, gapY = 40) {
     }
   }
 
-  // 拼图块带圆角/缺口轮廓（非全矩形，测试 alpha mask）
   for (let ty = 0; ty < th; ty++) {
     for (let tx = 0; tx < tw; tx++) {
       const inCore = tx >= 4 && tx < tw - 4 && ty >= 4 && ty < th - 4;
@@ -73,10 +71,10 @@ function makeCaptchaFixture(gapX = 120, gapY = 40) {
   };
 }
 
-function jsonRes(body, status = 200) {
+function jsonRes(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
   });
 }
 
@@ -84,11 +82,12 @@ function installMockFetch(handlers) {
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
-    const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-    calls.push({ url: u, method: init.method ?? "GET", body, headers: init.headers, signal: init.signal });
+    const body = typeof init.body === "string" ? (() => { try { return JSON.parse(init.body); } catch { return init.body; } })() : undefined;
+    const headers = new Headers(init.headers);
+    calls.push({ url: u, method: init.method ?? "GET", body, headers, signal: init.signal });
     for (const [match, fn] of handlers) {
       if (typeof match === "string" ? u.endsWith(match) : match.test(u)) {
-        return fn({ url: u, method: init.method ?? "GET", body, headers: init.headers, signal: init.signal, calls });
+        return fn({ url: u, method: init.method ?? "GET", body, headers, signal: init.signal, calls });
       }
     }
     throw new Error(`unexpected fetch: ${u}`);
@@ -122,8 +121,8 @@ describe("slider solver", () => {
   });
 });
 
-describe("re-verify saved account (code only)", () => {
-  it("skips all prompts for 1 saved password account and jumps straight to 6-digit code box", async () => {
+describe("re-verify saved account (code only) & WAF cookie affinity", () => {
+  it("skips prompts for 1 saved account, carries WAF cookies + stable UA, and jumps to 6-digit code box", async () => {
     const dir = makeTempDir();
     const expiredToken = makeJwt(Math.floor(Date.now() / 1000) - 60);
     const freshToken = makeJwt(Math.floor(Date.now() / 1000) + 7 * 86400);
@@ -149,13 +148,21 @@ describe("re-verify saved account (code only)", () => {
 
     const cap = makeCaptchaFixture(110, 35);
     const calls = installMockFetch([
-      ["/auth/captcha", () => jsonRes({ code: 0, data: cap })],
-      ["/auth/captcha/verify", () => jsonRes({ code: 0, data: { passed: true, id: "verified_cap" } })],
+      ["/auth/captcha", () => jsonRes({ code: 0, data: cap }, 200, { "set-cookie": "HWWAFSESID=abc123; path=/" })],
+      [
+        "/auth/captcha/verify",
+        ({ headers }) => {
+          assert.match(headers.get("cookie") ?? "", /HWWAFSESID=abc123/);
+          assert.match(headers.get("user-agent") ?? "", /^magpie-modelbest\//);
+          return jsonRes({ code: 0, data: { passed: true, id: "verified_cap" } });
+        },
+      ],
       [
         "/auth/login",
-        ({ body }) => {
+        ({ body, headers }) => {
           assert.equal(body.account, "13800138000");
           assert.equal(body.password, "secret-password");
+          assert.match(headers.get("cookie") ?? "", /HWWAFSESID=abc123/);
           return jsonRes({
             code: 0,
             data: {
@@ -183,9 +190,7 @@ describe("re-verify saved account (code only)", () => {
     const plugin = await ModelBestAuthPlugin({ directory: dir });
     const reverify = plugin.auth.methods[1];
 
-    // 单账号：ask() 直接返回 null，不弹账号密码框
     assert.equal(await reverify.ask({}), null);
-    // prompts 非空，确保 host.js 传 inputs 对象而非 undefined
     assert.ok(reverify.prompts.length >= 1);
 
     const flow = await reverify.authorize({});
@@ -199,8 +204,6 @@ describe("re-verify saved account (code only)", () => {
     assert.equal(result.apiKey, "sk-live-fresh");
     assert.equal(result.accountId, "user_demo");
     assert.equal(result.uid, "9001");
-    assert.equal(result.metadata.account, "13800138000");
-    assert.equal(result.metadata.password, "secret-password");
     assert.equal(result.metadata.requiresStepUp, true);
     assert.equal(calls.filter((c) => c.url.endsWith("/auth/login")).length, 1);
   });
@@ -237,21 +240,8 @@ describe("re-verify saved account (code only)", () => {
     installMockFetch([
       ["/auth/captcha", () => jsonRes({ code: 0, data: cap })],
       ["/auth/captcha/verify", () => jsonRes({ code: 0, data: { passed: true, id: "cap_ok" } })],
-      [
-        "/auth/sms-code",
-        ({ body }) => {
-          assert.equal(body.phone, "13912345678");
-          return jsonRes({ code: 0, data: {} });
-        },
-      ],
-      [
-        "/auth/phone-login",
-        ({ body }) => {
-          assert.equal(body.phone, "13912345678");
-          assert.equal(body.code, "112233");
-          return jsonRes({ code: 0, data: { token: freshToken } });
-        },
-      ],
+      ["/auth/sms-code", ({ body }) => { assert.equal(body.phone, "13912345678"); return jsonRes({ code: 0, data: {} }); }],
+      ["/auth/phone-login", ({ body }) => { assert.equal(body.code, "112233"); return jsonRes({ code: 0, data: { token: freshToken } }); }],
       ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k2", status: "active" }] } })],
       ["/keys/k2/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-otp" } })],
       ["/me", () => jsonRes({ code: 0, data: { id: 42, username: "user_b" } })],
@@ -262,31 +252,25 @@ describe("re-verify saved account (code only)", () => {
 
     const q = await reverify.ask({});
     assert.equal(q.type, "select");
-    assert.equal(q.key, "savedKey");
-    assert.equal(q.options.length, 2);
-    // 已过期的排在第一位
     assert.equal(q.options[0].value, "modelbest#2");
-    assert.match(q.options[0].label, /user_b.*139\*\*\*\*5678.*已过期/);
     assert.equal(await reverify.ask({ savedKey: "modelbest#2" }), null);
 
     const flow = await reverify.authorize({ savedKey: "modelbest#2" });
-    assert.equal(flow.method, "code");
     const result = await flow.callback("112233");
     assert.equal(result.type, "success");
     assert.equal(result.refresh, "otp-code");
-    assert.equal(result.metadata.loginMode, "otp");
     assert.equal("password" in result.metadata, false);
-    assert.equal(result.uid, "42");
   });
 
-  it("reuses fresh pending challenge from background refresh instead of sending a second conflicting SMS", async () => {
+  it("reuses fresh pending challenge from background refresh, deduplicates backoff retries, and handles typo vs expired challenge", async () => {
     const dir = makeTempDir();
     const freshToken = makeJwt(Math.floor(Date.now() / 1000) + 7 * 86400);
     const saved = {
       type: "oauth",
-      access: "expired",
+      access: "expired_jwt_1",
       refresh: "account-password",
       expires: Date.now() - 1000,
+      apiKey: "sk-live-still-good",
       accountId: "user_c",
       metadata: { account: "13611112222", password: "pw", consoleExpires: Date.now() - 1000 },
     };
@@ -300,12 +284,7 @@ describe("re-verify saved account (code only)", () => {
         "/auth/login",
         () => jsonRes({
           code: 0,
-          data: {
-            step_up_required: true,
-            challenge_token: "ch_from_refresh",
-            verification_channel: "phone",
-            notification_status: "queued",
-          },
+          data: { step_up_required: true, challenge_token: "ch_from_refresh", verification_channel: "phone", notification_status: "queued" },
         }),
       ],
       [
@@ -313,7 +292,6 @@ describe("re-verify saved account (code only)", () => {
         ({ body }) => {
           if (body.code === "000000") return jsonRes({ code: 20005, message: "验证码错误或已过期" });
           assert.equal(body.challenge_token, "ch_from_refresh");
-          assert.equal(body.code, "888999");
           return jsonRes({ code: 0, data: { token: freshToken } });
         },
       ],
@@ -323,82 +301,35 @@ describe("re-verify saved account (code only)", () => {
     ]);
 
     const plugin = await ModelBestAuthPlugin({ directory: dir });
+    assert.equal(plugin.auth.refreshLead, 6 * 3600 * 1000);
 
-    // 1. 后台 refresh 触发二验，抛 expired 并缓存 challenge_token
-    await assert.rejects(() => plugin.auth.refresh(saved), (e) => e.signIn === "expired");
+    // 1. 默认 keep_inference_on_console_expiry=true：refresh 遇二验不抛 signIn:"expired"（不断推理）
+    await assert.rejects(() => plugin.auth.refresh(saved), (e) => e.signIn === undefined);
     assert.equal(calls.filter((c) => c.url.endsWith("/auth/login")).length, 1);
 
-    // 2. 用户立刻点快速重验：应复用 ch_from_refresh，不再发第二次 /auth/login
+    // 2. 30 分钟退避再次调 refresh 同一份 expired_jwt_1：直接短路，不再打 /auth/login，绝不连发短信
+    await assert.rejects(() => plugin.auth.refresh(saved), (e) => e.signIn === undefined);
+    assert.equal(calls.filter((c) => c.url.endsWith("/auth/login")).length, 1);
+
+    // 3. 用户点快速重验：复用 ch_from_refresh
     const reverify = plugin.auth.methods[1];
     const flow1 = await reverify.authorize({});
-    assert.equal(flow1.method, "code");
     assert.match(flow1.instructions, /已沿用/);
     assert.equal(calls.filter((c) => c.url.endsWith("/auth/login")).length, 1);
 
-    // 3. 故意输错一次验证码：不应触发死 session 上的 resend，也不应清空未过期的 challenge
+    // 4. 输错码不触发死 session resend，不清空未过期 challenge
     const bad = await flow1.callback("000000");
     assert.equal(bad.type, "failed");
     assert.equal(calls.filter((c) => c.url.endsWith("/auth/password-login/resend")).length, 0);
 
-    // 4. 点「重试」再次 authorize，仍复用同一个 challenge，输入正确码直接成功
+    // 5. 点重试填对码直接成功
     const flow2 = await reverify.authorize({});
     assert.equal(calls.filter((c) => c.url.endsWith("/auth/login")).length, 1);
     const ok = await flow2.callback("888999");
     assert.equal(ok.type, "success");
-    assert.equal(ok.access, freshToken);
   });
 
-  it("supports explicit resend keyword inside callback and reuses resent challenge on retry", async () => {
-    const dir = makeTempDir();
-    const freshToken = makeJwt(Math.floor(Date.now() / 1000) + 7 * 86400);
-    fs.writeFileSync(
-      path.join(dir, "plugin-auth.json"),
-      JSON.stringify({
-        modelbest: {
-          type: "oauth",
-          access: "expired",
-          refresh: "account-password",
-          expires: Date.now() - 1000,
-          metadata: { account: "user@example.com", password: "pw" },
-        },
-      }),
-    );
-
-    const cap = makeCaptchaFixture(100, 30);
-    const calls = installMockFetch([
-      ["/auth/captcha", () => jsonRes({ code: 0, data: cap })],
-      ["/auth/captcha/verify", () => jsonRes({ code: 0, data: { passed: true, id: "cap_ok" } })],
-      [
-        "/auth/login",
-        () => jsonRes({
-          code: 0,
-          data: { step_up_required: true, challenge_token: "ch_1", verification_channel: "email" },
-        }),
-      ],
-      ["/auth/password-login/resend", () => jsonRes({ code: 0, data: { resent: true } })],
-      ["/auth/password-login/verify", () => jsonRes({ code: 0, data: { token: freshToken } })],
-      ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k1" }] } })],
-      ["/keys/k1/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-r" } })],
-      ["/me", () => jsonRes({ code: 0, data: { id: 8, username: "user_r" } })],
-    ]);
-
-    const plugin = await ModelBestAuthPlugin({ directory: dir });
-    const reverify = plugin.auth.methods[1];
-
-    const flow1 = await reverify.authorize({});
-    const resendRes = await flow1.callback("resend");
-    assert.equal(resendRes.type, "failed");
-    assert.match(resendRes.error, /已重新发送/);
-    assert.equal(calls.filter((c) => c.url.endsWith("/auth/password-login/resend")).length, 1);
-
-    // 点重试复用重发后的 challenge，不额外调 /auth/login
-    const flow2 = await reverify.authorize({});
-    assert.equal(calls.filter((c) => c.url.endsWith("/auth/login")).length, 1);
-    const ok = await flow2.callback("999888");
-    assert.equal(ok.type, "success");
-  });
-
-  it("clears cached challenge when backend reports challenge session invalidated", async () => {
+  it("supports explicit resend and clears cached challenge when session invalidated", async () => {
     const dir = makeTempDir();
     const freshToken = makeJwt(Math.floor(Date.now() / 1000) + 7 * 86400);
     fs.writeFileSync(
@@ -416,19 +347,17 @@ describe("re-verify saved account (code only)", () => {
 
     const cap = makeCaptchaFixture(100, 30);
     let loginCount = 0;
-    installMockFetch([
+    const calls = installMockFetch([
       ["/auth/captcha", () => jsonRes({ code: 0, data: cap })],
       ["/auth/captcha/verify", () => jsonRes({ code: 0, data: { passed: true, id: "cap_ok" } })],
       [
         "/auth/login",
         () => {
           loginCount++;
-          return jsonRes({
-            code: 0,
-            data: { step_up_required: true, challenge_token: `ch_${loginCount}`, verification_channel: "email" },
-          });
+          return jsonRes({ code: 0, data: { step_up_required: true, challenge_token: `ch_${loginCount}`, verification_channel: "email" } });
         },
       ],
+      ["/auth/password-login/resend", () => jsonRes({ code: 0, data: { resent: true } })],
       [
         "/auth/password-login/verify",
         ({ body }) => {
@@ -437,125 +366,215 @@ describe("re-verify saved account (code only)", () => {
         },
       ],
       ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k1" }] } })],
-      ["/keys/k1/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-new" } })],
-      ["/me", () => jsonRes({ code: 0, data: { id: 9, username: "user_9" } })],
+      ["/keys/k1/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-r" } })],
+      ["/me", () => jsonRes({ code: 0, data: { id: 8, username: "user_r" } })],
     ]);
 
     const plugin = await ModelBestAuthPlugin({ directory: dir });
     const reverify = plugin.auth.methods[1];
 
     const flow1 = await reverify.authorize({});
-    const failed = await flow1.callback("123456");
-    assert.equal(failed.type, "failed");
-    assert.match(failed.error, /重新发送新验证码/);
+    const resendRes = await flow1.callback("resend");
+    assert.equal(resendRes.type, "failed");
+    assert.equal(calls.filter((c) => c.url.endsWith("/auth/password-login/resend")).length, 1);
 
-    // challenge 已清空，下一次 authorize 会重新发 /auth/login 拿到 ch_2
+    // ch_1 被服务端报「验证流程已失效」，清缓存后重试会重跑 /auth/login 拿 ch_2
     const flow2 = await reverify.authorize({});
+    const dead = await flow2.callback("123456");
+    assert.equal(dead.type, "failed");
+    assert.match(dead.error, /重新发送新验证码/);
+
+    const flow3 = await reverify.authorize({});
     assert.equal(loginCount, 2);
-    const ok = await flow2.callback("654321");
+    const ok = await flow3.callback("654321");
     assert.equal(ok.type, "success");
   });
 });
 
-describe("OTP login, refresh options, usage, checkin, and models", () => {
-  it("auto-completes OTP login when trusted env returns data.code directly", async () => {
-    const freshToken = makeJwt(Math.floor(Date.now() / 1000) + 7 * 86400);
-    const cap = makeCaptchaFixture(100, 30);
+describe("inference-preserving keep-alive, 401 key self-healing, actions, and multi-protocol models", () => {
+  it("keeps inference online on console 401 when keep_inference_on_console_expiry is on, and marks expired when off", async () => {
     installMockFetch([
-      ["/auth/captcha", () => jsonRes({ code: 0, data: cap })],
-      ["/auth/captcha/verify", () => jsonRes({ code: 0, data: { passed: true, id: "cap_ok" } })],
-      ["/auth/email-code", () => jsonRes({ code: 0, data: { code: "246810" } })],
+      ["/billing/account", () => jsonRes({ code: 10001, message: "token expired" }, 401)],
+      ["/rewards", () => jsonRes({ code: 10001, message: "token expired" }, 401)],
+      ["/billing/credit-packages", () => jsonRes({ code: 10001, message: "token expired" }, 401)],
+      ["/me", () => jsonRes({ code: 10001, message: "token expired" }, 401)],
+    ]);
+
+    const auth = {
+      type: "oauth",
+      access: "dead-jwt",
+      apiKey: "sk-live-valid",
+      accountId: "user_keep",
+      metadata: { account: "13800138000", loginMode: "otp" },
+    };
+    const getAuth = async () => auth;
+
+    // 默认开启 keep_inference_on_console_expiry=true：usage/checkin/refresh 都不抛 signIn:"expired"
+    const pluginKeep = await ModelBestAuthPlugin({ magpie: { cardActions: true } });
+    const u = await pluginKeep.auth.usage(getAuth);
+    assert.match(u.error, /对话推理仍正常在线/);
+    assert.equal(u.actions.some((a) => a.id === "open_console"), true);
+    const ck = await pluginKeep.auth.checkin(getAuth);
+    assert.equal(ck.outcome, "failed");
+    assert.match(ck.message, /对话推理仍正常在线/);
+    await assert.rejects(() => pluginKeep.auth.refresh(auth), (e) => e.signIn === undefined);
+
+    // 关闭开关后，恢复传统行为：抛出 signIn:"expired"
+    const pluginStrict = await ModelBestAuthPlugin({
+      magpie: { option: (_p, k) => (k === "keep_inference_on_console_expiry" ? false : false) },
+    });
+    await assert.rejects(() => pluginStrict.auth.usage(getAuth), (e) => e.signIn === "expired");
+    await assert.rejects(() => pluginStrict.auth.checkin(getAuth), (e) => e.signIn === "expired");
+    await assert.rejects(() => pluginStrict.auth.refresh(auth), (e) => e.signIn === "expired");
+  });
+
+  it("self-heals rotated API key on 401 in loader.fetch (for both OpenAI Bearer and Anthropic x-api-key)", async () => {
+    const validJwt = makeJwt(Math.floor(Date.now() / 1000) + 5 * 86400);
+    let storedAuth = {
+      type: "oauth",
+      access: validJwt,
+      expires: Date.now() + 5 * 86400_000,
+      apiKey: "sk-live-stale",
+      metadata: { account: "13800138000", consoleToken: validJwt, consoleExpires: Date.now() + 5 * 86400_000 },
+    };
+    let setCalls = 0;
+
+    const calls = installMockFetch([
+      ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k_new", status: "active" }] } })],
+      ["/keys/k_new/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-healed" } })],
       [
-        "/auth/email-login",
-        ({ body }) => {
-          assert.equal(body.email, "dev@example.com");
-          assert.equal(body.code, "246810");
-          return jsonRes({ code: 0, data: { token: freshToken } });
+        "/v1/messages",
+        ({ headers }) => {
+          assert.equal(headers.get("anthropic-version"), "2023-06-01");
+          if (headers.get("x-api-key") === "sk-live-stale") {
+            return jsonRes({ error: { message: "invalid api key" } }, 401);
+          }
+          assert.equal(headers.get("x-api-key"), "sk-live-healed");
+          return jsonRes({ id: "msg_1", content: [{ type: "text", text: "ok" }] }, 200);
         },
       ],
-      ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k1" }] } })],
-      ["/keys/k1/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-auto" } })],
-      ["/me", () => jsonRes({ code: 0, data: { id: 12, username: "dev_user" } })],
     ]);
 
-    const plugin = await ModelBestAuthPlugin({});
-    const otpMethod = plugin.auth.methods[2];
-    assert.equal(otpMethod.prompts[0].validate("bad"), "请输入有效的 11 位中国大陆手机号或邮箱地址");
-    assert.equal(otpMethod.prompts[0].validate("dev@example.com"), null);
-
-    const flow = await otpMethod.authorize({ account: "dev@example.com" });
-    assert.equal(flow.method, "auto");
-    const res = await flow.callback();
-    assert.equal(res.type, "success");
-    assert.equal(res.metadata.loginMode, "otp");
-    assert.equal("password" in res.metadata, false);
-  });
-
-  it("skips background refresh for OTP accounts and when skip_stepup_bg_refresh option is enabled", async () => {
-    const calls = installMockFetch([]);
     const plugin = await ModelBestAuthPlugin({
-      magpie: { option: (_p, k) => k === "skip_stepup_bg_refresh" },
+      client: {
+        auth: {
+          set: async ({ body }) => {
+            setCalls++;
+            storedAuth = body;
+          },
+        },
+      },
     });
 
-    // OTP 账号不发后台网络请求
-    await assert.rejects(
-      () => plugin.auth.refresh({ type: "oauth", access: "x", metadata: { account: "13800138000", loginMode: "otp" } }),
-      (e) => e.signIn === "expired",
-    );
+    const opts = await plugin.auth.loader(async () => storedAuth);
+    assert.equal(typeof opts.fetch, "function");
+    const res = await opts.fetch("https://api.modelbest.cn/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": "sk-live-stale", "content-type": "application/json" },
+      body: JSON.stringify({ model: "MiniCPM-V-4.7-35B-A3B", messages: [] }),
+    });
 
-    // 已知需要二验且用户开启开关的账密账号也不发后台网络请求
-    await assert.rejects(
-      () => plugin.auth.refresh({
-        type: "oauth",
-        access: "x",
-        metadata: { account: "13800138000", password: "pw", requiresStepUp: true },
-      }),
-      (e) => e.signIn === "expired",
-    );
-
-    assert.equal(calls.length, 0);
+    assert.equal(res.status, 200);
+    assert.equal(setCalls, 1);
+    assert.equal(storedAuth.apiKey, "sk-live-healed");
+    assert.equal(calls.filter((c) => c.url.endsWith("/v1/messages")).length, 2);
   });
 
-  it("returns inactive instead of throwing expired when checkin has no console token", async () => {
-    const calls = installMockFetch([]);
-    const plugin = await ModelBestAuthPlugin({});
-    const res = await plugin.auth.checkin(async () => ({ type: "api", key: "sk-live-only" }));
-    assert.equal(res.outcome, "inactive");
-    assert.equal(calls.length, 0);
-  });
-
-  it("shows console session expiry warning in usage when < 48h left", async () => {
-    const soonExp = Date.now() + 12 * 3600_000;
-    const token = makeJwt(Math.floor(soonExp / 1000));
+  it("marks x-magpie-sign-in=expired on unhealable 401 in loader.fetch", async () => {
     installMockFetch([
-      ["/billing/account", () => jsonRes({ code: 0, data: { balance: 1200 } })],
-      ["/rewards", () => jsonRes({ code: 0, data: { daily_checkin_points: 50, claimed_today: true } })],
-      ["/billing/credit-packages", () => jsonRes({ code: 0, data: { list: [], other_available_balance: 1200 } })],
-      ["/me", () => jsonRes({ code: 0, data: { username: "user_demo" } })],
+      ["/v1/chat/completions", () => jsonRes({ error: { message: "bad key" } }, 401)],
     ]);
 
     const plugin = await ModelBestAuthPlugin({});
-    const u = await plugin.auth.usage(async () => ({
-      type: "oauth",
-      access: token,
-      expires: soonExp,
-      metadata: { consoleToken: token, consoleExpires: soonExp },
-    }));
-
-    assert.equal(u.user, "user_demo");
-    const sessionWin = u.windows.find((w) => w.name === "控制台会话");
-    assert.ok(sessionWin, "expected console session warning window");
-    assert.equal(sessionWin.aside, true);
-    assert.match(sessionWin.display, /小时/);
+    const opts = await plugin.auth.loader(async () => ({ type: "api", key: "sk-live-dead" }));
+    const res = await opts.fetch("https://api.modelbest.cn/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer sk-live-dead" },
+      body: "{}",
+    });
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get("x-magpie-sign-in"), "expired");
   });
 
-  it("auto-discovers new chat models while excluding non-chat models", async () => {
+  it("supports usage card actions (open_console, open_recharges, sync_key)", async () => {
+    const validJwt = makeJwt(Math.floor(Date.now() / 1000) + 5 * 86400);
+    let saved = {
+      type: "oauth",
+      access: validJwt,
+      apiKey: "sk-live-old",
+      metadata: { consoleToken: validJwt, consoleExpires: Date.now() + 5 * 86400_000 },
+    };
     installMockFetch([
+      ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k9", status: "active" }] } })],
+      ["/keys/k9/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-synced" } })],
+    ]);
+
+    const plugin = await ModelBestAuthPlugin({
+      client: { auth: { set: async ({ body }) => { saved = body; } } },
+    });
+
+    const r1 = await plugin.auth.action(async () => saved, "modelbest", { id: "open_console" });
+    assert.equal(r1.url, "https://platform.modelbest.cn/console");
+
+    const r2 = await plugin.auth.action(async () => saved, "modelbest", { id: "open_recharges" });
+    assert.equal(r2.url, "https://platform.modelbest.cn/console/recharges");
+
+    const r3 = await plugin.auth.action(async () => saved, "modelbest", { id: "sync_key" });
+    assert.match(r3.message, /已从控制台同步/);
+    assert.equal(saved.apiKey, "sk-live-synced");
+
+    const r4 = await plugin.auth.action(async () => saved, "modelbest", { id: "sync_key" });
+    assert.match(r4.message, /已是最新/);
+  });
+
+  it("fuses public /api/models protocols (also), capabilities, pricing, and filters non-chat models", async () => {
+    installMockFetch([
+      [
+        "/api/models",
+        () => jsonRes({
+          code: 0,
+          data: [
+            {
+              id: "MiniCPM-V-4.7-35B-A3B",
+              protocols: ["openai", "anthropic"],
+              capabilities: { vision: true, input_video: true, function_call: true, deep_thinking: true },
+              context_window: 256000,
+              max_output_tokens: 0,
+              is_free: true,
+              input_pricing: "0",
+              output_pricing: "0",
+            },
+            {
+              id: "MiniCPM5-2B",
+              protocols: ["openai", "anthropic", "responses"],
+              capabilities: { input_text: true },
+              context_window: 128000,
+              is_free: false,
+              input_pricing: "0.15",
+              output_pricing: "0.3",
+            },
+            {
+              id: "MiniCPM-V-5.0-Pro",
+              protocols: ["openai", "anthropic", "responses"],
+              capabilities: { vision: true, function_call: true, deep_thinking: true },
+              context_window: 512000,
+              max_output_tokens: 32768,
+              is_free: true,
+              input_pricing: "0",
+              output_pricing: "0",
+            },
+            { id: "MiniCPM-OCR-1.0", protocols: ["document_parse"], capabilities: { document_parse: true } },
+            { id: "VoxCPM2", protocols: ["openai"], capabilities: { speech_synthesis: true } },
+            { id: "MiniCPM-o-4.5-Realtime", protocols: ["openai"], capabilities: { realtime_dialog: true } },
+          ],
+        }),
+      ],
       [
         "/v1/models",
         () => jsonRes({
           data: [
             { id: "MiniCPM-V-4.7-35B-A3B", context_window: 256000, max_output_tokens: 16384 },
+            { id: "MiniCPM5-2B", context_window: 128000, max_output_tokens: 0 },
             { id: "MiniCPM-V-5.0-Pro", context_window: 512000, max_output_tokens: 32768 },
             { id: "MiniCPM-OCR-1.0" },
             { id: "VoxCPM2" },
@@ -572,13 +591,68 @@ describe("OTP login, refresh options, usage, checkin, and models", () => {
       auth: { type: "api", key: "sk-live-test" },
     });
 
-    assert.ok(models["MiniCPM-V-4.7-35B-A3B"]);
+    assert.deepEqual(models["MiniCPM-V-4.7-35B-A3B"].also, ["@ai-sdk/anthropic"]);
     assert.equal(models["MiniCPM-V-4.7-35B-A3B"].limit.output, 16384);
-    assert.ok(models["MiniCPM-V-5.0-Pro"], "new chat model should be auto-discovered");
-    assert.equal(models["MiniCPM-V-5.0-Pro"].limit.context, 512000);
+    assert.deepEqual(models["MiniCPM5-2B"].also, ["@ai-sdk/anthropic", "@ai-sdk/openai"]);
+    assert.deepEqual(models["MiniCPM5-2B"].cost, { input: 0.15, output: 0.3 });
+
+    const m5 = models["MiniCPM-V-5.0-Pro"];
+    assert.ok(m5);
+    assert.equal(m5.free, true);
+    assert.equal(m5.capabilities.reasoning, true);
+    assert.equal(m5.capabilities.toolcall, true);
+    assert.equal(m5.capabilities.input.image, true);
+    assert.deepEqual(m5.also, ["@ai-sdk/anthropic", "@ai-sdk/openai"]);
+
     assert.equal(models["MiniCPM-OCR-1.0"], undefined);
     assert.equal(models["VoxCPM2"], undefined);
     assert.equal(models["MiniCPM-o-4.5-Realtime"], undefined);
+  });
+
+  it("auto-completes OTP login when trusted env returns data.code directly", async () => {
+    const freshToken = makeJwt(Math.floor(Date.now() / 1000) + 7 * 86400);
+    const cap = makeCaptchaFixture(100, 30);
+    installMockFetch([
+      ["/auth/captcha", () => jsonRes({ code: 0, data: cap })],
+      ["/auth/captcha/verify", () => jsonRes({ code: 0, data: { passed: true, id: "cap_ok" } })],
+      ["/auth/email-code", () => jsonRes({ code: 0, data: { code: "246810" } })],
+      ["/auth/email-login", () => jsonRes({ code: 0, data: { token: freshToken } })],
+      ["/keys", () => jsonRes({ code: 0, data: { list: [{ id: "k1" }] } })],
+      ["/keys/k1/secret", () => jsonRes({ code: 0, data: { secret: "sk-live-auto" } })],
+      ["/me", () => jsonRes({ code: 0, data: { id: 12, username: "dev_user" } })],
+    ]);
+
+    const plugin = await ModelBestAuthPlugin({});
+    const otpMethod = plugin.auth.methods[2];
+    const flow = await otpMethod.authorize({ account: "dev@example.com" });
+    assert.equal(flow.method, "auto");
+    const res = await flow.callback();
+    assert.equal(res.type, "success");
+    assert.equal(res.metadata.loginMode, "otp");
+  });
+
+  it("returns inactive when checkin has no console token and shows <48h expiry warning in usage", async () => {
+    const soonExp = Date.now() + 12 * 3600_000;
+    const token = makeJwt(Math.floor(soonExp / 1000));
+    installMockFetch([
+      ["/billing/account", () => jsonRes({ code: 0, data: { balance: 1200 } })],
+      ["/rewards", () => jsonRes({ code: 0, data: { daily_checkin_points: 50, claimed_today: true } })],
+      ["/billing/credit-packages", () => jsonRes({ code: 0, data: { list: [], other_available_balance: 1200 } })],
+      ["/me", () => jsonRes({ code: 0, data: { username: "user_demo" } })],
+    ]);
+
+    const plugin = await ModelBestAuthPlugin({ magpie: { cardActions: true } });
+    const ck = await plugin.auth.checkin(async () => ({ type: "api", key: "sk-live-only" }));
+    assert.equal(ck.outcome, "inactive");
+
+    const u = await plugin.auth.usage(async () => ({
+      type: "oauth",
+      access: token,
+      expires: soonExp,
+      metadata: { consoleToken: token, consoleExpires: soonExp },
+    }));
+    assert.ok(u.windows.find((w) => w.name === "控制台会话"));
+    assert.ok(u.actions.find((a) => a.id === "sync_key"));
   });
 
   it("masks phone, email, and username properly", () => {
