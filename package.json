@@ -1,11 +1,15 @@
 {
   "name": "magpie-modelbest",
-  "version": "0.5.4",
-  "description": "ModelBest (面壁智能 / MiniCPM) provider plugin for magpie and OpenCode — server-side sign-in with account and password, credit balance, daily check-in, silent token renewal",
+  "version": "0.6.0",
+  "description": "ModelBest (面壁智能 / MiniCPM) provider plugin for magpie and OpenCode — server-side sign-in, code-only re-verification for saved accounts, passwordless SMS/email code login, credit balance, daily check-in, silent token renewal",
   "type": "module",
   "main": "./index.mjs",
   "exports": { "./server": "./index.mjs" },
   "files": ["index.mjs", "slider.mjs", "vendor/", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test index.test.mjs",
+    "verify": "node verify.mjs"
+  },
   "keywords": ["opencode", "opencode-plugin", "opencode-provider", "magpie", "modelbest", "minicpm"],
   "license": "MIT",
   "author": "samir2015dzh",
@@ -18,8 +22,8 @@
   "magpie": {
     "name": "ModelBest 面壁智能",
     "summary": {
-      "zh": "面壁智能 MiniCPM：填一次账号密码，二次验证会弹框收码；积分与每日签到直接显示，token 到期自动续（服务器可用，不需要浏览器）",
-      "en": "ModelBest MiniCPM: sign in once with account and password, credits and daily check-in, silent renewal — works headless on a server"
+      "zh": "面壁智能 MiniCPM：支持账密登录或免密验证码登录，已登录账号到期重验直接填 6 位验证码（免输账密）；积分与每日签到直接显示，无需浏览器",
+      "en": "ModelBest MiniCPM: password or passwordless OTP sign-in, code-only re-verification for saved accounts, credits and daily check-in — works headless on a server"
     },
     "maxConcurrency": 8,
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCI+PHJlY3Qgd2lkdGg9IjQ4IiBoZWlnaHQ9IjQ4IiByeD0iMTIiIGZpbGw9IiMxYjFiMWYiLz48cGF0aCBkPSJNMTIgMzJsMTItMjAgMTIgMjB6IiBmaWxsPSIjZmZmIi8+PC9zdmc+"
