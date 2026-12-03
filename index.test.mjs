@@ -655,6 +655,14 @@ describe("inference-preserving keep-alive, 401 key self-healing, actions, and mu
     assert.ok(u.actions.find((a) => a.id === "sync_key"));
   });
 
+  it("avoids placement=top on plugin options (workaround for Magpie .top height:46px collision)", async () => {
+    const plugin = await ModelBestAuthPlugin({});
+    assert.ok(plugin.auth.options.length >= 2);
+    for (const opt of plugin.auth.options) {
+      assert.notEqual(opt.placement, "top", `option ${opt.key} must not set placement: "top"`);
+    }
+  });
+
   it("masks phone, email, and username properly", () => {
     assert.equal(_internal.maskAccount("13800138000"), "138****8000");
     assert.equal(_internal.maskAccount("alice@example.com"), "al***@example.com");

@@ -19,7 +19,7 @@ const PROVIDER = "modelbest";
 const API = "https://api.modelbest.cn/v1";
 const CONSOLE = "https://platform.modelbest.cn/api";
 const CONSOLE_WEB = "https://platform.modelbest.cn/console";
-const UA = "magpie-modelbest/0.7.0";
+const UA = "magpie-modelbest/0.7.1";
 const LOGIN_TRIES = 6;
 const CHALLENGE_TTL_MS = 3 * 60 * 1000;
 const CONSOLE_WARN_MS = 48 * 60 * 60 * 1000;
@@ -803,30 +803,29 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
       provider: PROVIDER,
       // 提前 6 小时开始后台保活续期（免二验账号有充裕的指数退避重试窗口）
       refreshLead: REFRESH_LEAD_MS,
+      // 注意：不要给选项设 placement: "top"——当前 Magpie 前端会把 .plugin-options.top 命中顶栏 .top 的 height: 46px 规则导致多行选项溢出重叠
       options: [
         {
           key: "keep_inference_on_console_expiry",
           label: "控制台过期时保持推理在线",
           labels: { zh: "控制台过期时保持推理在线", en: "Keep API inference alive on console expiry" },
-          description: "开启后，7 天控制台会话过期（仅影响积分与签到）时不会中断永久 API Key 的对话推理，仅在用量卡片提示续期；关闭则将整个账号标为需要重新登录",
+          description: "7 天控制台会话过期（仅影响积分与签到）时不断开永久 API Key 推理，仅在用量卡片提示续期",
           descriptions: {
-            zh: "开启后，7 天控制台会话过期（仅影响积分与签到）时不会中断永久 API Key 的对话推理，仅在用量卡片提示续期；关闭则将整个账号标为需要重新登录",
-            en: "Keep routing inference via the permanent API key when the 7-day console session expires (only pausing balance/check-in); disable to mark the account signed out.",
+            zh: "7 天控制台会话过期（仅影响积分与签到）时不断开永久 API Key 推理，仅在用量卡片提示续期",
+            en: "Keep routing via the permanent API key when the 7-day console session expires (pausing credits/check-in only).",
           },
           default: true,
-          placement: "top",
         },
         {
           key: "skip_stepup_bg_refresh",
           label: "二验账号不后台自动试登",
           labels: { zh: "二验账号不后台自动试登", en: "Skip background refresh for 2FA accounts" },
-          description: "开启后，已知需要验证码的账号在 7 天到期前不再后台发登录请求，避免非预期时间收到验证码短信；到期后点「已登录账号重验（仅填验证码）」即可",
+          description: "已知需要验证码的账号到期前不再后台发登录请求，避免非预期时间收到短信；到期点快速重验即可",
           descriptions: {
-            zh: "开启后，已知需要验证码的账号在 7 天到期前不再后台发登录请求，避免非预期时间收到验证码短信；到期后点「已登录账号重验（仅填验证码）」即可",
-            en: "Skip background login attempts before expiry for accounts that previously required 2FA, avoiding unexpected SMS/email codes; renew via Re-verify Saved Account.",
+            zh: "已知需要验证码的账号到期前不再后台发登录请求，避免非预期时间收到短信；到期点快速重验即可",
+            en: "Skip background login attempts before expiry for 2FA accounts to avoid unexpected SMS/email codes.",
           },
           default: false,
-          placement: "top",
         },
       ],
       methods: [
