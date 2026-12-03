@@ -1,4 +1,4 @@
-// 自测：静态检查 + 验证二次验证分支的接口能通
+// 自测：静态检查 + 验证登录链与二次验证/验证码接口能通
 import { ModelBestAuthPlugin, _internal } from "./index.mjs";
 import * as mod from "./index.mjs";
 
@@ -6,24 +6,27 @@ console.log("导出面:", Object.entries(mod).map(([k, v]) => `${k}:${typeof v}`
 
 const plugin = await ModelBestAuthPlugin({ client: { auth: { set: async () => {} } } });
 console.log("methods:", plugin.auth.methods.map((m) => `${m.type}:${m.label}`).join(" | "));
-console.log("prompts:", plugin.auth.methods.find((m) => m.type === "oauth").prompts.map((p) => p.key).join(", "));
+console.log("options:", plugin.auth.options.map((o) => o.key).join(", "));
 
 // 缺凭据
 const empty = async () => ({ type: "oauth", access: "", apiKey: "" });
 console.log("空凭据 usage:", JSON.stringify(await plugin.auth.usage(empty)));
+console.log("空凭据 checkin:", JSON.stringify(await plugin.auth.checkin(empty)));
 try {
   await plugin.auth.refresh({ type: "oauth", access: "x", metadata: {} });
 } catch (e) {
   console.log("无账号密码时 refresh →", e.message, "| signIn:", e.signIn);
 }
 
-const oauth = plugin.auth.methods.find((m) => m.type === "oauth");
+const pwdMethod = plugin.auth.methods[0];
+const reverifyMethod = plugin.auth.methods[1];
+console.log("reverify 0账号 ask():", JSON.stringify(await reverifyMethod.ask({})));
 
 // 假账号：应该走到 /auth/login 并被拒，证明滑块在服务端能过
 console.log("\n[1] 假账号跑完整登录链（会真解一次滑块）…");
 let t0 = Date.now();
 try {
-  const flow = await oauth.authorize({ account: "probe@example.invalid", password: "wrong-password" });
+  const flow = await pwdMethod.authorize({ account: "probe@example.invalid", password: "wrong-password" });
   console.log("    authorize 返回了:", Object.keys(flow).join(","));
 } catch (e) {
   console.log(`    结果 → ${e.message}（${Date.now() - t0}ms）`);
@@ -38,11 +41,20 @@ try {
   console.log("    结果 →", e.message);
 }
 
+// 原生邮箱验证码登录接口探活（假邮箱 + 假验证码，不触发发信）
+console.log("\n[3] /auth/email-login 探活…");
+try {
+  await _internal.verifyOtpLogin("email", "probe@example.invalid", "123456");
+  console.log("    居然通过（意料之外）");
+} catch (e) {
+  console.log("    结果 →", e.message);
+}
+
 // 真凭据（可选）
 const account = process.env.MB_ACCOUNT;
 const password = process.env.MB_PASSWORD;
 if (account && password) {
-  console.log("\n[3] 真账号…");
+  console.log("\n[4] 真账号…");
   t0 = Date.now();
   const first = await _internal.beginPasswordLogin(account, password).catch((e) => ({ error: e.message }));
   if (first.error) console.log("    失败:", first.error);

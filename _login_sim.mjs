@@ -15,13 +15,13 @@ async function attempt() {
   const cap = (await post("/auth/captcha", {})).data;
   const master = decode(cap.master_b64);
   const tile = decode(cap.tile_b64);
-  const hit = findGap(master, tile.w, tile.h);
+  const hit = findGap(master, tile.w, tile.h, { tile, tileY: cap.tile_y });
   const v = await post("/auth/captcha/verify", { id: cap.id, x: hit.x, y: cap.tile_y });
   return v?.code === 0 && v?.data?.passed === true ? { ok: true, id: v.data.id } : { ok: false };
 }
 
 const MAX = Number(process.argv[2] || 8);
-const ROUNDS = Number(process.argv[3] || 4);
+const ROUNDS = Number(process.argv[3] || 6);
 const used = [];
 for (let r = 0; r < ROUNDS; r++) {
   let n = 0;
