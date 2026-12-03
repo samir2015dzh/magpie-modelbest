@@ -1,4 +1,4 @@
-// 自测：静态检查 + 验证登录链与二次验证/验证码接口能通
+// 自测：静态检查 + 在线验证滑块/登录/验证码接口与公开模型目录融合
 import { ModelBestAuthPlugin, _internal } from "./index.mjs";
 import * as mod from "./index.mjs";
 
@@ -6,21 +6,32 @@ console.log("导出面:", Object.entries(mod).map(([k, v]) => `${k}:${typeof v}`
 
 const plugin = await ModelBestAuthPlugin({ client: { auth: { set: async () => {} } } });
 console.log("methods:", plugin.auth.methods.map((m) => `${m.type}:${m.label}`).join(" | "));
-console.log("options:", plugin.auth.options.map((o) => o.key).join(", "));
+console.log("options:", plugin.auth.options.map((o) => `${o.key}(default=${o.default})`).join(", "));
+console.log("refreshLead(h):", plugin.auth.refreshLead / 3600e3);
 
 // 缺凭据
 const empty = async () => ({ type: "oauth", access: "", apiKey: "" });
 console.log("空凭据 usage:", JSON.stringify(await plugin.auth.usage(empty)));
 console.log("空凭据 checkin:", JSON.stringify(await plugin.auth.checkin(empty)));
+console.log("卡片动作 open_console:", JSON.stringify(await plugin.auth.action(empty, "modelbest", { id: "open_console" })));
 try {
   await plugin.auth.refresh({ type: "oauth", access: "x", metadata: {} });
 } catch (e) {
-  console.log("无账号密码时 refresh →", e.message, "| signIn:", e.signIn);
+  console.log("无凭据 refresh →", e.message, "| signIn:", e.signIn);
 }
 
 const pwdMethod = plugin.auth.methods[0];
 const reverifyMethod = plugin.auth.methods[1];
 console.log("reverify 0账号 ask():", JSON.stringify(await reverifyMethod.ask({})));
+
+// 公开目录 /api/models 实时融合与多协议直通检查
+console.log("\n[0] 公开 /api/models 融合与多协议直通…");
+const cfg = {};
+await plugin.config(cfg);
+const fused = await plugin.provider.models(cfg.provider.modelbest, {});
+for (const [id, m] of Object.entries(fused)) {
+  console.log(`    ${id}: ctx=${m.limit.context}, free=${!!m.free}, also=${JSON.stringify(m.also ?? [])}`);
+}
 
 // 假账号：应该走到 /auth/login 并被拒，证明滑块在服务端能过
 console.log("\n[1] 假账号跑完整登录链（会真解一次滑块）…");

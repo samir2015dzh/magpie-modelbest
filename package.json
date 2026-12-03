@@ -1,7 +1,7 @@
 {
   "name": "magpie-modelbest",
-  "version": "0.6.0",
-  "description": "ModelBest (面壁智能 / MiniCPM) provider plugin for magpie and OpenCode — server-side sign-in, code-only re-verification for saved accounts, passwordless SMS/email code login, credit balance, daily check-in, silent token renewal",
+  "version": "0.7.0",
+  "description": "ModelBest (面壁智能 / MiniCPM) provider plugin for magpie and OpenCode — code-only re-verification, passwordless OTP login, inference-preserving console keep-alive, native Anthropic/Responses passthrough, and 401 API key self-healing",
   "type": "module",
   "main": "./index.mjs",
   "exports": { "./server": "./index.mjs" },
@@ -22,8 +22,8 @@
   "magpie": {
     "name": "ModelBest 面壁智能",
     "summary": {
-      "zh": "面壁智能 MiniCPM：支持账密登录或免密验证码登录，已登录账号到期重验直接填 6 位验证码（免输账密）；积分与每日签到直接显示，无需浏览器",
-      "en": "ModelBest MiniCPM: password or passwordless OTP sign-in, code-only re-verification for saved accounts, credits and daily check-in — works headless on a server"
+      "zh": "面壁智能 MiniCPM：已登录账号免账密仅填验证码重验、免密 OTP 登录、控制台过期不中断 API 推理、原生 Anthropic/Responses 多协议直通、401 自动换 Key 自愈与每日签到（服务器可用，无需浏览器）",
+      "en": "ModelBest MiniCPM: code-only re-verification, passwordless OTP sign-in, uninterrupted API inference on console expiry, native Anthropic/Responses passthrough, 401 key self-healing, credits and daily check-in — works headless on a server"
     },
     "maxConcurrency": 8,
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0OCA0OCI+PHJlY3Qgd2lkdGg9IjQ4IiBoZWlnaHQ9IjQ4IiByeD0iMTIiIGZpbGw9IiMxYjFiMWYiLz48cGF0aCBkPSJNMTIgMzJsMTItMjAgMTIgMjB6IiBmaWxsPSIjZmZmIi8+PC9zdmc+"

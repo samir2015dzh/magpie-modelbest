@@ -1,13 +1,14 @@
 // magpie 供应商插件：ModelBest / 面壁智能（MiniCPM）
 //
-// 推理走 https://api.modelbest.cn/v1（OpenAI 兼容）；积分与签到走控制台
+// 推理走 https://api.modelbest.cn/v1（同时支持 OpenAI Chat Completions，以及部分模型原生的
+// Anthropic Messages / OpenAI Responses 协议直通）；积分与签到走控制台
 // https://platform.modelbest.cn/api（Bearer = 网页里的 map_token）。
 //
-// magpie 通常跑在服务器或容器里，那里没有浏览器可以借，所以登录只能在服务端完成：
+// magpie 通常跑在服务器或容器里，没有浏览器可借，所以登录全在服务端纯 HTTP 完成：
 // 1. 账号密码登录：自动过滑块 → 换 console token → 顺手取/建 API key；
-//    账号开了二次验证时弹框收 6 位码；未开二验的账号到期自动静默续期。
-// 2. 已登录账号快速重验（仅填验证码）：直接读取 magpie 保存的已有账号凭据，
-//    跳过账号和密码输入框，直接发码并弹 6 位验证码框（单账号 0 表单直达验证码）。
+//    未开二验的账号提前 6 小时后台静默续期；开了二验弹框收 6 位码。
+// 2. 已登录账号快速重验（仅填验证码）：直接读取 plugin-auth.json 里的已存账号凭据，
+//    跳过账密输入直达 6 位验证码框；控制台 7 天会话过期时默认不中断永久 API Key 推理。
 // 3. 手机 / 邮箱验证码登录（不存密码）：走原生 /auth/sms-code 或 /auth/email-code，
 //    本地不落明文密码，7 天到期后同样支持一键快速重验。
 import fs from "node:fs";
@@ -17,10 +18,12 @@ import { decode, findGap } from "./slider.mjs";
 const PROVIDER = "modelbest";
 const API = "https://api.modelbest.cn/v1";
 const CONSOLE = "https://platform.modelbest.cn/api";
-const UA = "magpie-modelbest/0.6.0";
+const CONSOLE_WEB = "https://platform.modelbest.cn/console";
+const UA = "magpie-modelbest/0.7.0";
 const LOGIN_TRIES = 6;
 const CHALLENGE_TTL_MS = 3 * 60 * 1000;
 const CONSOLE_WARN_MS = 48 * 60 * 60 * 1000;
+const REFRESH_LEAD_MS = 6 * 3600 * 1000;
 
 // 模型快照（/api/models 与 /v1/models）。
 //
@@ -35,12 +38,15 @@ const CONSOLE_WARN_MS = 48 * 60 * 60 * 1000;
 // MiniCPM-o-4.5-Realtime 走实时通道。
 const THINK = { low: {}, medium: {}, high: {} };
 const NON_CHAT_PATTERNS = [/ocr-1\.0/i, /voxcpm/i, /realtime/i];
+const ANTHROPIC_ALSO = ["@ai-sdk/anthropic"];
+const FULL_MULTI_ALSO = ["@ai-sdk/anthropic", "@ai-sdk/openai"];
+
 const MODELS = {
   "MiniCPM-V-4.7-35B-A3B": {
-    ctx: 256000, image: true, video: true, toolcall: true, reasoning: true, variants: THINK, free: true,
+    ctx: 256000, image: true, video: true, toolcall: true, reasoning: true, variants: THINK, free: true, also: ANTHROPIC_ALSO,
   },
   "MiniCPM-V-4.7-1B": {
-    ctx: 256000, image: true, video: true, toolcall: true, reasoning: true, variants: THINK, free: true,
+    ctx: 256000, image: true, video: true, toolcall: true, reasoning: true, variants: THINK, free: true, also: ANTHROPIC_ALSO,
   },
   "MiniCPM-V-4.6": {
     ctx: 256000, image: true, video: true, toolcall: true, reasoning: true, variants: THINK, cost: [0.2, 1.6],
@@ -48,39 +54,80 @@ const MODELS = {
   "MiniCPM-V-4.5": {
     ctx: 40000, image: true, video: true, toolcall: true, reasoning: true, variants: THINK, cost: [0.2, 1.6],
   },
-  "MiniCPM5-2B": { ctx: 128000, reasoning: true, variants: THINK, cost: [0.15, 0.3] },
-  "MiniCPM5-1B": { ctx: 128000, reasoning: true, variants: THINK, toolcall: true, cost: [0.1, 0.2] },
+  "MiniCPM5-2B": {
+    ctx: 128000, reasoning: true, variants: THINK, cost: [0.15, 0.3], also: FULL_MULTI_ALSO,
+  },
+  "MiniCPM5-1B": {
+    ctx: 128000, reasoning: true, variants: THINK, toolcall: true, cost: [0.1, 0.2], also: FULL_MULTI_ALSO,
+  },
   // 唯一不认 reasoning_effort 的模型：加了也没反应，别给档位
   "MiniCPM-OCR-Jev": { ctx: 32000, image: true, file: true },
 };
 
+function alsoFromProtocols(protocols) {
+  if (!Array.isArray(protocols) || !protocols.length) return [];
+  const out = [];
+  if (protocols.includes("anthropic")) out.push("@ai-sdk/anthropic");
+  if (protocols.includes("responses")) out.push("@ai-sdk/openai");
+  return out;
+}
+
+function parsePrice(v, fallback) {
+  if (v === undefined || v === null || v === "") return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 // 入口只导出插件函数，辅助函数放 _internal，否则 magpie 会把每个导出函数都当插件跑
-const modelOf = (id) => {
+function modelOf(id, catalog, live) {
   const m = MODELS[id] ?? {};
-  const images = !!m.image;
+  const catCaps = catalog?.capabilities && typeof catalog.capabilities === "object" ? catalog.capabilities : {};
+  const images = Boolean(m.image ?? (catCaps.vision || catCaps.input_image));
+  const video = Boolean(m.video ?? catCaps.input_video);
+  const file = Boolean(m.file ?? catCaps.input_file);
+  const toolcall = Boolean(m.toolcall ?? catCaps.function_call);
+  const reasoning = Boolean(m.reasoning ?? (catCaps.deep_thinking || catCaps.show_reasoning));
+  const variants = m.variants ?? (reasoning ? THINK : undefined);
+  const free = typeof catalog?.is_free === "boolean" ? catalog.is_free : Boolean(m.free);
+  const also = Array.isArray(catalog?.protocols)
+    ? alsoFromProtocols(catalog.protocols)
+    : Array.isArray(m.also) ? [...m.also] : [];
+
+  const ctx = live?.context_window || catalog?.context_window || m.ctx || 128000;
+  const out = live?.max_output_tokens || catalog?.max_output_tokens || m.out || 8192;
+  const inCost = parsePrice(catalog?.input_pricing, m.cost?.[0] ?? 0);
+  const outCost = parsePrice(catalog?.output_pricing, m.cost?.[1] ?? 0);
+
   return {
     id,
     name: id,
-    limit: { context: m.ctx ?? 128000, output: m.out ?? 8192 },
+    limit: { context: ctx, output: out },
     capabilities: {
-      reasoning: !!m.reasoning,
-      toolcall: !!m.toolcall,
-      attachment: !!(m.image || m.video || m.file),
-      input: { text: true, image: images, video: !!m.video, pdf: !!m.file },
+      reasoning,
+      toolcall,
+      attachment: Boolean(images || video || file),
+      input: { text: true, image: images, video, pdf: file },
     },
-    modalities: { input: ["text", ...(images ? ["image"] : []), ...(m.video ? ["video"] : [])] },
-    cost: { input: m.cost?.[0] ?? 0, output: m.cost?.[1] ?? 0 },
-    ...(m.variants ? { variants: { ...m.variants } } : {}),
-    ...(m.free ? { free: true } : {}),
+    modalities: { input: ["text", ...(images ? ["image"] : []), ...(video ? ["video"] : [])] },
+    cost: { input: inCost, output: outCost },
+    ...(variants ? { variants: { ...variants } } : {}),
+    ...(free ? { free: true } : {}),
+    ...(also.length ? { also } : {}),
   };
-};
+}
 
-const isChatModel = (id, live) => {
+function isChatModel(id, live, catalog) {
   if (!id || NON_CHAT_PATTERNS.some((re) => re.test(id))) return false;
   const proto = String(live?.protocol ?? live?.type ?? live?.model_type ?? "").toLowerCase();
   if (proto && /document_parse|tts|audio|speech|realtime|embedding/.test(proto)) return false;
+  const caps = catalog?.capabilities;
+  if (caps && (caps.document_parse || caps.speech_synthesis || caps.realtime_dialog)) return false;
+  if (Array.isArray(catalog?.protocols) && catalog.protocols.length) {
+    const hasChat = catalog.protocols.some((p) => p === "openai" || p === "anthropic" || p === "responses");
+    if (!hasChat) return false;
+  }
   return true;
-};
+}
 
 // ---------- 账号格式与脱敏 ----------
 
@@ -112,6 +159,29 @@ function expiryHint(expires, now = Date.now()) {
   return `剩余约 ${Math.ceil(hours / 24)} 天`;
 }
 
+// ---------- 单轮 WAF Cookie 透传 ----------
+
+function createCookieJar() {
+  const jar = new Map();
+  return {
+    absorb(headers) {
+      if (!headers) return;
+      const list = typeof headers.getSetCookie === "function"
+        ? headers.getSetCookie()
+        : headers.get?.("set-cookie") ? [headers.get("set-cookie")] : [];
+      for (const raw of list) {
+        const pair = String(raw ?? "").split(";")[0]?.trim();
+        const eq = pair?.indexOf("=") ?? -1;
+        if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      }
+    },
+    header() {
+      if (!jar.size) return "";
+      return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+    },
+  };
+}
+
 // ---------- 控制台 ----------
 
 function tokenExp(token) {
@@ -137,17 +207,21 @@ function consoleExpiresOf(auth, token) {
   return token ? tokenExp(token) : 0;
 }
 
-async function cpost(pathName, body, token, signal) {
+async function cpost(pathName, body, token, signal, jar) {
+  const cookie = jar?.header?.();
   const res = await fetch(CONSOLE + pathName, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       "accept-language": "zh-CN",
+      "user-agent": UA,
       ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(cookie ? { cookie } : {}),
     },
     body: JSON.stringify(body ?? {}),
     ...(signal ? { signal } : {}),
   });
+  jar?.absorb?.(res.headers);
   return { status: res.status, json: await res.json().catch(() => null) };
 }
 
@@ -158,6 +232,7 @@ async function consoleGet(token, pathName, init) {
       authorization: `Bearer ${token}`,
       "content-type": "application/json",
       "accept-language": "zh-CN",
+      "user-agent": UA,
       ...(init?.headers ?? {}),
     },
   });
@@ -168,6 +243,22 @@ async function consoleGet(token, pathName, init) {
   }
   if (!res.ok || (body && body.code !== 0)) throw new Error(body?.message || `控制台回答 ${res.status}`);
   return body?.data;
+}
+
+// 公开模型目录（免登录），包含各模型原生支持的 protocols、capabilities、is_free 与价格
+async function fetchPublicCatalog() {
+  try {
+    const res = await fetch(`${CONSOLE}/models`, {
+      headers: { "accept-language": "zh-CN", "user-agent": UA },
+    });
+    if (!res.ok) return {};
+    const body = await res.json().catch(() => null);
+    const list = body?.data?.list ?? (Array.isArray(body?.data) ? body.data : []);
+    if (!Array.isArray(list)) return {};
+    return Object.fromEntries(list.filter((m) => m?.id).map((m) => [m.id, m]));
+  } catch {
+    return {};
+  }
 }
 
 // API key 也由插件自己搞定，用户不用去控制台复制
@@ -191,16 +282,16 @@ async function apiKeyFrom(token, signal) {
 
 // ---------- 滑块 ----------
 
-async function solveCaptcha(signal) {
+async function solveCaptcha(signal, jar) {
   for (let i = 0; i < 3; i++) {
-    const { json } = await cpost("/auth/captcha", {}, undefined, signal);
+    const { json } = await cpost("/auth/captcha", {}, undefined, signal, jar);
     const cap = json?.data;
     if (!cap?.master_b64 || !cap?.tile_b64) continue;
     const tile = decode(cap.tile_b64);
     const hit = findGap(decode(cap.master_b64), tile.w, tile.h, { tile, tileY: cap.tile_y });
     if (hit.x < 0) continue;
     // go-captcha 的 confirm 给的是拼图最终 left（绝对坐标），不是拖拽位移
-    const v = await cpost("/auth/captcha/verify", { id: cap.id, x: hit.x, y: cap.tile_y }, undefined, signal);
+    const v = await cpost("/auth/captcha/verify", { id: cap.id, x: hit.x, y: cap.tile_y }, undefined, signal, jar);
     if (v.json?.code === 0 && v.json?.data?.passed && v.json.data.id) return v.json.data.id;
   }
   throw new Error("滑块没解出来，稍后重试");
@@ -218,20 +309,22 @@ async function solveCaptcha(signal) {
  */
 async function beginPasswordLogin(account, password, signal) {
   let last = "";
+  let lastCode = null;
+  const jar = createCookieJar();
   for (let i = 0; i < LOGIN_TRIES; i++) {
-    const captchaId = await solveCaptcha(signal).catch((e) => {
+    const captchaId = await solveCaptcha(signal, jar).catch((e) => {
       if (signal?.aborted) throw e;
       return null;
     });
     if (!captchaId) continue;
-    const { json } = await cpost("/auth/login", { account, password, captcha_id: captchaId }, undefined, signal);
+    const { json } = await cpost("/auth/login", { account, password, captcha_id: captchaId }, undefined, signal, jar);
     if (json?.code === 0) {
       const d = json.data ?? {};
       if (d.token) return { token: d.token };
       if (d.step_up_required && d.challenge_token) {
         // 服务端把验证码直接给了（可信环境）：自己验掉，用户看不到这一步
         if (/^\d{6}$/.test(String(d.code ?? ""))) {
-          const auto = await verifyStepUp(d.challenge_token, String(d.code), signal).catch(() => null);
+          const auto = await verifyStepUp(d.challenge_token, String(d.code), signal, jar).catch(() => null);
           if (auto) return { token: auto, autoStepUp: true };
           // 猜错了就退回让用户填，别把人卡死
         }
@@ -244,14 +337,17 @@ async function beginPasswordLogin(account, password, signal) {
       }
     }
     last = json?.message ?? `code ${json?.code}`;
+    lastCode = json?.code ?? null;
     if (json?.code !== 20013) break; // 20013 = 人机验证未通过，换张图继续
   }
-  throw new Error(`ModelBest 登录失败：${last}`);
+  const err = new Error(`ModelBest 登录失败：${last}`);
+  if (lastCode != null) err.apiCode = lastCode;
+  throw err;
 }
 
 // 密码登录第二步（仅在要求二次验证时）：6 位验证码换 token
-async function verifyStepUp(challengeToken, code, signal) {
-  const { json } = await cpost("/auth/password-login/verify", { challenge_token: challengeToken, code }, undefined, signal);
+async function verifyStepUp(challengeToken, code, signal, jar) {
+  const { json } = await cpost("/auth/password-login/verify", { challenge_token: challengeToken, code }, undefined, signal, jar);
   if (json?.code === 0 && json.data?.token) return json.data.token;
   const err = new Error(json?.message || "验证码不对，再试一次");
   if (json?.code != null) err.apiCode = json.code;
@@ -277,9 +373,10 @@ async function beginOtpLogin(account, signal) {
   const endpoint = kind === "phone" ? "/auth/sms-code" : "/auth/email-code";
   const channel = kind === "phone" ? "手机" : "邮箱";
   let last = "";
+  const jar = createCookieJar();
 
   for (let i = 0; i < LOGIN_TRIES; i++) {
-    const captchaId = await solveCaptcha(signal).catch((e) => {
+    const captchaId = await solveCaptcha(signal, jar).catch((e) => {
       if (signal?.aborted) throw e;
       return null;
     });
@@ -287,12 +384,12 @@ async function beginOtpLogin(account, signal) {
     const payload = kind === "phone"
       ? { phone: trimmed, captcha_id: captchaId }
       : { email: trimmed, captcha_id: captchaId };
-    const { json } = await cpost(endpoint, payload, undefined, signal);
+    const { json } = await cpost(endpoint, payload, undefined, signal, jar);
     if (json?.code === 0) {
       const d = json.data ?? {};
       // 可信环境直接返回 6 位码时自动登录，省掉弹框
       if (/^\d{6}$/.test(String(d.code ?? ""))) {
-        const auto = await verifyOtpLogin(kind, trimmed, String(d.code), signal).catch(() => null);
+        const auto = await verifyOtpLogin(kind, trimmed, String(d.code), signal, jar).catch(() => null);
         if (auto) return { token: auto, autoOtp: true };
       }
       return { kind, channel, account: trimmed, notified: true };
@@ -304,10 +401,10 @@ async function beginOtpLogin(account, signal) {
 }
 
 // 原生手机/邮箱验证码登录第二步：6 位验证码换 token
-async function verifyOtpLogin(kind, account, code, signal) {
+async function verifyOtpLogin(kind, account, code, signal, jar) {
   const endpoint = kind === "phone" ? "/auth/phone-login" : "/auth/email-login";
   const payload = kind === "phone" ? { phone: account, code } : { email: account, code };
-  const { json } = await cpost(endpoint, payload, undefined, signal);
+  const { json } = await cpost(endpoint, payload, undefined, signal, jar);
   if (json?.code === 0 && json.data?.token) return json.data.token;
   const err = new Error(json?.message || "验证码不对，再试一次");
   if (json?.code != null) err.apiCode = json.code;
@@ -319,6 +416,12 @@ async function verifyOtpLogin(kind, account, code, signal) {
 function isChallengeExpiredError(err) {
   const msg = String(err?.message ?? "");
   return /验证流程|重新登录|challenge|session.*expired|not found/i.test(msg);
+}
+
+// 判断密码登录失败是否属于确定性的凭据错误（不应在后台反复重试，也不应等下一次退避再撞）
+function isCredentialRejectedError(err) {
+  const msg = String(err?.message ?? "");
+  return /密码错误|账号或密码|禁用|冻结|锁定|password.*invalid|invalid.*credentials/i.test(msg);
 }
 
 // token → 一整套凭据（顺便把 API key 与用户 uid/username 也取好）
@@ -423,6 +526,18 @@ function formatSavedOption(saved) {
   };
 }
 
+function withUpdatedApiKey(auth, freshKey) {
+  if (!auth || typeof auth !== "object") return null;
+  if (auth.type === "oauth") return { ...auth, apiKey: freshKey };
+  return { ...auth, key: freshKey };
+}
+
+function cloneWithHeader(res, name, value) {
+  const headers = new Headers(res.headers);
+  headers.set(name, value);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 // ---------- 插件 ----------
 
 export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) => {
@@ -430,6 +545,10 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
   const seenAuths = new Map();
   // 短时缓存刚刚发出的 challenge / OTP 会话，避免后台 refresh 或输错码后重复发冲突短信
   const pendingChallenges = new Map();
+  // 记录同一份即将过期 JWT 已尝试过后台二验的结果，防止 keepInference 模式下每 30 分钟退避反复发短信
+  const refreshTriedForToken = new Map();
+  // 并发 401 时的 API Key 自愈去重表
+  const healingInFlight = new Map();
 
   const rememberAuth = (auth) => {
     if (!auth || typeof auth !== "object") return;
@@ -440,6 +559,25 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
   };
 
   const savedAccounts = () => readSavedAccountsFromDir(directory, seenAuths);
+
+  const shouldKeepInference = (auth) => {
+    if (!apiKeyOf(auth)) return false;
+    const opt = magpie?.option?.(PROVIDER, "keep_inference_on_console_expiry");
+    return opt === undefined ? true : opt === true;
+  };
+
+  const cardActionsFor = (hasLiveConsole) => {
+    if (magpie?.cardActions === false) return undefined;
+    return hasLiveConsole
+      ? [
+          { id: "sync_key", label: "同步 API Key" },
+          { id: "open_console", label: "打开控制台" },
+        ]
+      : [
+          { id: "open_console", label: "打开控制台" },
+          { id: "open_recharges", label: "充值与账单" },
+        ];
+  };
 
   const getFreshPending = (account, expectedKind) => {
     const k = String(account ?? "").trim().toLowerCase();
@@ -459,7 +597,41 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
   };
 
   const clearPending = (account) => {
-    pendingChallenges.delete(String(account ?? "").trim().toLowerCase());
+    const k = String(account ?? "").trim().toLowerCase();
+    pendingChallenges.delete(k);
+    refreshTriedForToken.delete(k);
+  };
+
+  // 当推理请求收到 401 时，若控制台会话仍有效，尝试拉取/重建新 API Key 并回写，实现无感自愈
+  const healApiKey = async (auth, failedKey, signal) => {
+    const token = consoleTokenOf(auth);
+    if (!token) return "";
+    const exp = consoleExpiresOf(auth, token);
+    if (exp > 0 && exp <= Date.now()) return "";
+
+    const scopeKey = magpie?.account?.(PROVIDER) || String(auth?.metadata?.account ?? failedKey ?? PROVIDER);
+    const running = healingInFlight.get(scopeKey);
+    if (running) return running;
+
+    const job = (async () => {
+      try {
+        const freshKey = await apiKeyFrom(token, signal);
+        if (!freshKey || freshKey === failedKey) return "";
+        const nextAuth = withUpdatedApiKey(auth, freshKey);
+        if (nextAuth) {
+          rememberAuth(nextAuth);
+          await client?.auth?.set?.({ path: { id: PROVIDER }, body: nextAuth }).catch(() => {});
+        }
+        return freshKey;
+      } catch {
+        return "";
+      }
+    })().finally(() => {
+      healingInFlight.delete(scopeKey);
+    });
+
+    healingInFlight.set(scopeKey, job);
+    return job;
   };
 
   const makeCodeFlow = ({ account, password, loginMode, challenge, reused }) => {
@@ -629,7 +801,21 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
 
     auth: {
       provider: PROVIDER,
+      // 提前 6 小时开始后台保活续期（免二验账号有充裕的指数退避重试窗口）
+      refreshLead: REFRESH_LEAD_MS,
       options: [
+        {
+          key: "keep_inference_on_console_expiry",
+          label: "控制台过期时保持推理在线",
+          labels: { zh: "控制台过期时保持推理在线", en: "Keep API inference alive on console expiry" },
+          description: "开启后，7 天控制台会话过期（仅影响积分与签到）时不会中断永久 API Key 的对话推理，仅在用量卡片提示续期；关闭则将整个账号标为需要重新登录",
+          descriptions: {
+            zh: "开启后，7 天控制台会话过期（仅影响积分与签到）时不会中断永久 API Key 的对话推理，仅在用量卡片提示续期；关闭则将整个账号标为需要重新登录",
+            en: "Keep routing inference via the permanent API key when the 7-day console session expires (only pausing balance/check-in); disable to mark the account signed out.",
+          },
+          default: true,
+          placement: "top",
+        },
         {
           key: "skip_stepup_bg_refresh",
           label: "二验账号不后台自动试登",
@@ -805,50 +991,65 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
         },
       ],
 
-      // magpie 在 expires 前自动调用。
-      // - 验证码登录账号 / 开启「二验账号不后台自动试登」的二验账号：不发后台登录请求，避免半夜收短信。
-      // - 密码登录账号：尝试静默续期；如果触发二验，把 challenge_token 短时缓存 3 分钟，
-      //   用户收到短信后立刻点「已登录账号重验（仅填验证码）」即可直接填入收到的码，不重发冲突短信。
+      // magpie 在 expires - refreshLead（提前 6 小时）起自动调用。
+      // - 开启 keep_inference_on_console_expiry（默认）且有有效 API key 时，控制台续期遇二验不会抛
+      //   signIn: "expired"，从而保持对话推理不断线；同时按当前 access token 去重，防止后台退避重复发短信。
       async refresh(auth) {
         rememberAuth(auth);
         const meta = auth?.metadata ?? {};
         const account = String(meta.account ?? "").trim();
+        const acctKey = account.toLowerCase();
+        const curAccess = String(auth?.access ?? "");
+        const keepInference = shouldKeepInference(auth);
+
+        const failRefresh = (message) => {
+          const err = new Error(message);
+          if (!keepInference) err.signIn = "expired";
+          throw err;
+        };
 
         if (meta.loginMode === "otp" || !meta.password) {
-          throw Object.assign(
-            new Error(
-              account
-                ? "控制台 7 天会话已到期，点「已登录账号重验（仅填验证码）」填 6 位码即可续期"
-                : "没有可用的账号凭据，无法自动续期，请重新登录插件",
-            ),
-            { signIn: "expired" },
+          failRefresh(
+            account
+              ? "控制台 7 天会话已到期，点「已登录账号重验（仅填验证码）」填 6 位码即可续期"
+              : "没有可用的账号凭据，无法自动续期，请重新登录插件",
           );
         }
 
         if (!account) {
-          throw Object.assign(new Error("没有可用的账号密码，无法自动续期，请重新登录插件"), { signIn: "expired" });
+          failRefresh("没有可用的账号密码，无法自动续期，请重新登录插件");
         }
 
         if (meta.requiresStepUp && magpie?.option?.(PROVIDER, "skip_stepup_bg_refresh") === true) {
-          throw Object.assign(
-            new Error("已跳过二验账号后台试登，请点「已登录账号重验（仅填验证码）」续期"),
-            { signIn: "expired" },
-          );
+          failRefresh("已跳过二验账号后台试登，请点「已登录账号重验（仅填验证码）」续期");
+        }
+
+        // 同一份到期 JWT 已触发过二验/密码拒登后，不再反复打 /auth/login（避免 30 分钟退避反复发短信）
+        const prior = refreshTriedForToken.get(acctKey);
+        if (prior && prior.access === curAccess) {
+          failRefresh(prior.message);
         }
 
         let first;
         try {
           first = await beginPasswordLogin(account, meta.password);
         } catch (e) {
-          throw Object.assign(new Error(`自动续期失败：${e.message}`), { signIn: "expired" });
+          const msg = `自动续期失败：${e.message}`;
+          if (isCredentialRejectedError(e)) {
+            refreshTriedForToken.set(acctKey, { access: curAccess, message: msg });
+            failRefresh(msg);
+          }
+          // 网络抖动或滑块偶发失败：不标 expired，交给 magpie 指数退避在 6 小时窗口内自动重试
+          throw new Error(msg);
         }
+
         if (!first.token) {
+          const msg = "这个账号续期需要二次验证，点「已登录账号重验（仅填验证码）」填入收到的 6 位码即可";
           setPending(account, { ...first, account });
-          throw Object.assign(
-            new Error("这个账号续期需要二次验证，点「已登录账号重验（仅填验证码）」填入收到的 6 位码即可"),
-            { signIn: "expired" },
-          );
+          refreshTriedForToken.set(acctKey, { access: curAccess, message: msg });
+          failRefresh(msg);
         }
+
         clearPending(account);
         const c = await credentialFromLogin(first.token);
         const updated = {
@@ -872,21 +1073,79 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
         const auth = await getAuth();
         rememberAuth(auth);
         const key = apiKeyOf(auth);
-        return key ? { baseURL: API, apiKey: key } : { baseURL: API };
+        if (!key) return { baseURL: API };
+
+        return {
+          baseURL: API,
+          apiKey: key,
+          async fetch(url, init = {}) {
+            const headers = new Headers(init.headers);
+            // 多协议直通 Anthropic Messages 时兜底补齐 anthropic-version
+            if (String(url).includes("/messages") && headers.has("x-api-key") && !headers.has("anthropic-version")) {
+              headers.set("anthropic-version", "2023-06-01");
+            }
+            const res = await fetch(url, { ...init, headers });
+            if (res.status !== 401) return res;
+
+            // 推理拿到真 401（例如 API Key 在网页被轮换或删除）：尝试用有效控制台会话静默换新 Key 重试一次
+            const latest = await getAuth().catch(() => auth);
+            const failedKey = headers.get("x-api-key")
+              || String(headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
+              || apiKeyOf(latest);
+            const freshKey = await healApiKey(latest, failedKey, init.signal);
+            if (freshKey) {
+              res.body?.cancel?.().catch(() => {});
+              const retryHeaders = new Headers(headers);
+              if (retryHeaders.has("x-api-key")) retryHeaders.set("x-api-key", freshKey);
+              else retryHeaders.set("authorization", `Bearer ${freshKey}`);
+              return fetch(url, { ...init, headers: retryHeaders });
+            }
+
+            // 无法自愈：带 x-magpie-sign-in: expired 让宿主准确标记 API Key 失效
+            return cloneWithHeader(res, "x-magpie-sign-in", "expired");
+          },
+        };
       },
 
       async usage(getAuth) {
         const auth = await getAuth();
         rememberAuth(auth);
         const token = consoleTokenOf(auth);
-        if (!token) return { plan: "积分", error: "还没登录控制台：积分与签到读不到", windows: [] };
+        if (!token) {
+          return {
+            plan: "积分",
+            error: "还没登录控制台：积分与签到读不到（对话推理不受影响）",
+            windows: [],
+            ...(cardActionsFor(false) ? { actions: cardActionsFor(false) } : {}),
+          };
+        }
 
-        const [account, rewards, packs, me] = await Promise.all([
-          consoleGet(token, "/billing/account"),
-          consoleGet(token, "/rewards"),
-          consoleGet(token, "/billing/credit-packages"),
-          consoleGet(token, "/me").catch(() => null),
-        ]);
+        let account;
+        let rewards;
+        let packs;
+        let me;
+        try {
+          [account, rewards, packs, me] = await Promise.all([
+            consoleGet(token, "/billing/account"),
+            consoleGet(token, "/rewards"),
+            consoleGet(token, "/billing/credit-packages"),
+            consoleGet(token, "/me").catch(() => null),
+          ]);
+        } catch (e) {
+          if (e?.signIn === "expired" && shouldKeepInference(auth)) {
+            return {
+              plan: "积分",
+              user: auth?.accountId || undefined,
+              error: "控制台 7 天会话已过期（对话推理仍正常在线）· 点「已登录账号重验（仅填验证码）」恢复积分与签到",
+              windows: [
+                { name: "控制台会话", display: "已过期 · 对话推理正常，积分与签到已暂停", aside: true },
+              ],
+              ...(cardActionsFor(false) ? { actions: cardActionsFor(false) } : {}),
+            };
+          }
+          throw e;
+        }
+
         const balance = Number(account?.balance ?? 0);
         const daily = Number(rewards?.daily_checkin_points ?? 0);
         const claimed = !!rewards?.claimed_today;
@@ -940,7 +1199,33 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
           user: me?.username || undefined,
           balance: `${balance} 积分`,
           windows,
+          ...(cardActionsFor(true) ? { actions: cardActionsFor(true) } : {}),
         };
+      },
+
+      async action(getAuth, _provider, { id, signal } = {}) {
+        if (id === "open_console") {
+          return { message: "已打开 ModelBest 控制台", url: CONSOLE_WEB };
+        }
+        if (id === "open_recharges") {
+          return { message: "已打开 ModelBest 充值与账单页", url: `${CONSOLE_WEB}/recharges` };
+        }
+        if (id === "sync_key") {
+          const auth = await getAuth();
+          rememberAuth(auth);
+          const token = consoleTokenOf(auth);
+          if (!token) throw new Error("未登录控制台，无法同步 API Key");
+          const curKey = apiKeyOf(auth);
+          const freshKey = await apiKeyFrom(token, signal);
+          if (freshKey === curKey) return { message: "当前 API Key 已是最新，无需更新" };
+          const nextAuth = withUpdatedApiKey(auth, freshKey);
+          if (nextAuth) {
+            rememberAuth(nextAuth);
+            await client?.auth?.set?.({ path: { id: PROVIDER }, body: nextAuth });
+          }
+          return { message: "已从控制台同步最新 API Key" };
+        }
+        throw new Error(`未知卡片操作：${id}`);
       },
 
       async checkin(getAuth) {
@@ -950,17 +1235,27 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
         if (!token) {
           return { outcome: "inactive", message: "未登录控制台，无法签到（可改用账号/验证码登录，或补充控制台 token）" };
         }
-        const before = await consoleGet(token, "/rewards");
-        if (before?.claimed_today) return { outcome: "done", message: `今日已签到（${before.reward_date}）` };
-        const r = await consoleGet(token, "/rewards/daily-checkins", { method: "POST", body: "{}" });
-        if (r?.claimed) {
-          return {
-            outcome: "claimed",
-            credit: Number(r.reward_points ?? 0),
-            message: `签到 +${r.reward_points ?? 0} 积分，余额 ${r.balance} 积分`,
-          };
+        try {
+          const before = await consoleGet(token, "/rewards");
+          if (before?.claimed_today) return { outcome: "done", message: `今日已签到（${before.reward_date}）` };
+          const r = await consoleGet(token, "/rewards/daily-checkins", { method: "POST", body: "{}" });
+          if (r?.claimed) {
+            return {
+              outcome: "claimed",
+              credit: Number(r.reward_points ?? 0),
+              message: `签到 +${r.reward_points ?? 0} 积分，余额 ${r.balance} 积分`,
+            };
+          }
+          return { outcome: "done", message: `今日已领取（${r?.reward_date ?? before?.reward_date}）` };
+        } catch (e) {
+          if (e?.signIn === "expired" && shouldKeepInference(auth)) {
+            return {
+              outcome: "failed",
+              message: "控制台 7 天会话已过期，无法签到（对话推理仍正常在线）· 请点「已登录账号重验（仅填验证码）」续期",
+            };
+          }
+          throw e;
         }
-        return { outcome: "done", message: `今日已领取（${r?.reward_date ?? before?.reward_date}）` };
       },
     },
 
@@ -969,38 +1264,44 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
       async models(provider, { auth } = {}) {
         rememberAuth(auth);
         const key = apiKeyOf(auth);
-        if (!key) return provider.models;
-        const res = await fetch(`${API}/models`, { headers: { authorization: `Bearer ${key}`, "x-title": UA } });
-        if (!res.ok) return provider.models;
-        const { data } = await res.json().catch(() => ({}));
-        if (!Array.isArray(data)) return provider.models;
-        const listed = Object.fromEntries(data.map((m) => [m.id, m]));
+
+        // 并行读取公开目录 /api/models（含 protocols/capabilities/is_free/pricing）与账号 /v1/models
+        const [catalog, liveData] = await Promise.all([
+          fetchPublicCatalog(),
+          key
+            ? fetch(`${API}/models`, { headers: { authorization: `Bearer ${key}`, "x-title": UA, "user-agent": UA } })
+                .then((r) => (r.ok ? r.json().catch(() => null) : null))
+                .then((j) => (Array.isArray(j?.data) ? j.data : null))
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
         const out = {};
-        // 已有精调元数据的模型按原样合并实时窗口上限
-        for (const [id, base] of Object.entries(provider.models ?? {})) {
-          const live = listed[id];
-          if (!live) continue;
-          out[id] = {
-            ...base,
-            limit: {
-              context: live.context_window || base.limit?.context,
-              output: live.max_output_tokens || base.limit?.output,
-            },
-          };
+        if (Array.isArray(liveData)) {
+          const listed = Object.fromEntries(liveData.map((m) => [m.id, m]));
+          // 先保留内置精调顺序，融合 /api/models 协议/能力/免费标记与 /v1/models 实时上下文
+          for (const id of Object.keys(provider.models ?? {})) {
+            const live = listed[id];
+            if (!live) continue;
+            out[id] = modelOf(id, catalog[id], live);
+          }
+          // 前向兼容：自动纳入后端新上线的 chat 模型
+          for (const live of liveData) {
+            const id = live?.id;
+            if (!id || out[id] || !isChatModel(id, live, catalog[id])) continue;
+            out[id] = modelOf(id, catalog[id], live);
+          }
+        } else if (Object.keys(catalog).length) {
+          // 尚未填 key 或 /v1/models 暂不可用时，仍可用公开 /api/models 丰富内置列表
+          for (const id of Object.keys(provider.models ?? {})) {
+            out[id] = modelOf(id, catalog[id]);
+          }
+          for (const [id, cat] of Object.entries(catalog)) {
+            if (out[id] || !isChatModel(id, null, cat)) continue;
+            out[id] = modelOf(id, cat);
+          }
         }
-        // 前向兼容：后端新上线的对话模型自动纳入（跳过明确的 OCR-1.0 / TTS / Realtime 等非 chat 模型）
-        for (const live of data) {
-          const id = live?.id;
-          if (!id || out[id] || !isChatModel(id, live)) continue;
-          const base = modelOf(id);
-          out[id] = {
-            ...base,
-            limit: {
-              context: live.context_window || base.limit.context,
-              output: live.max_output_tokens || base.limit.output,
-            },
-          };
-        }
+
         return Object.keys(out).length ? out : provider.models;
       },
     },
@@ -1009,6 +1310,9 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
 
 export const _internal = {
   MODELS,
+  REFRESH_LEAD_MS,
+  alsoFromProtocols,
+  createCookieJar,
   modelOf,
   isChatModel,
   isPhone,
@@ -1017,6 +1321,7 @@ export const _internal = {
   maskAccount,
   expiryHint,
   tokenExp,
+  fetchPublicCatalog,
   solveCaptcha,
   beginPasswordLogin,
   verifyStepUp,
