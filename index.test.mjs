@@ -409,9 +409,10 @@ describe("inference-preserving keep-alive, 401 key self-healing, actions, and mu
     };
     const getAuth = async () => auth;
 
-    // 默认开启 keep_inference_on_console_expiry=true：usage/checkin/refresh 都不抛 signIn:"expired"
+    // 默认开启 keep_inference_on_console_expiry=true：usage/checkin/refresh 都不抛 signIn:"expired"，且 usage 显式标 signIn:"kept"
     const pluginKeep = await ModelBestAuthPlugin({ magpie: { cardActions: true } });
     const u = await pluginKeep.auth.usage(getAuth);
+    assert.equal(u.signIn, "kept");
     assert.match(u.error, /对话推理仍正常在线/);
     assert.equal(u.actions.some((a) => a.id === "open_console"), true);
     const ck = await pluginKeep.auth.checkin(getAuth);
@@ -446,10 +447,13 @@ describe("inference-preserving keep-alive, 401 key self-healing, actions, and mu
         "/v1/messages",
         ({ headers }) => {
           assert.equal(headers.get("anthropic-version"), "2023-06-01");
+          // 即使宿主只注了 Authorization: Bearer，loader.fetch 也应自动补齐 x-api-key 并在重试时同步刷新两处
           if (headers.get("x-api-key") === "sk-live-stale") {
+            assert.equal(headers.get("authorization"), "Bearer sk-live-stale");
             return jsonRes({ error: { message: "invalid api key" } }, 401);
           }
           assert.equal(headers.get("x-api-key"), "sk-live-healed");
+          assert.equal(headers.get("authorization"), "Bearer sk-live-healed");
           return jsonRes({ id: "msg_1", content: [{ type: "text", text: "ok" }] }, 200);
         },
       ],
@@ -470,7 +474,7 @@ describe("inference-preserving keep-alive, 401 key self-healing, actions, and mu
     assert.equal(typeof opts.fetch, "function");
     const res = await opts.fetch("https://api.modelbest.cn/v1/messages", {
       method: "POST",
-      headers: { "x-api-key": "sk-live-stale", "content-type": "application/json" },
+      headers: { authorization: "Bearer sk-live-stale", "content-type": "application/json" },
       body: JSON.stringify({ model: "MiniCPM-V-4.7-35B-A3B", messages: [] }),
     });
 
@@ -631,13 +635,22 @@ describe("inference-preserving keep-alive, 401 key self-healing, actions, and mu
     assert.equal(res.metadata.loginMode, "otp");
   });
 
-  it("returns inactive when checkin has no console token and shows <48h expiry warning in usage", async () => {
+  it("reports spent amount & used% (not remaining) in usage window and omits resetsAt on console session warning", async () => {
     const soonExp = Date.now() + 12 * 3600_000;
     const token = makeJwt(Math.floor(soonExp / 1000));
     installMockFetch([
-      ["/billing/account", () => jsonRes({ code: 0, data: { balance: 1200 } })],
+      ["/billing/account", () => jsonRes({ code: 0, data: { balance: 1250 } })],
       ["/rewards", () => jsonRes({ code: 0, data: { daily_checkin_points: 50, claimed_today: true } })],
-      ["/billing/credit-packages", () => jsonRes({ code: 0, data: { list: [], other_available_balance: 1200 } })],
+      [
+        "/billing/credit-packages",
+        () => jsonRes({
+          code: 0,
+          data: {
+            list: [{ status: "ACTIVE", original_amount: 1500, remaining_amount: 1250 }],
+            other_available_balance: 0,
+          },
+        }),
+      ],
       ["/me", () => jsonRes({ code: 0, data: { username: "user_demo" } })],
     ]);
 
@@ -651,8 +664,44 @@ describe("inference-preserving keep-alive, 401 key self-healing, actions, and mu
       expires: soonExp,
       metadata: { consoleToken: token, consoleExpires: soonExp },
     }));
-    assert.ok(u.windows.find((w) => w.name === "控制台会话"));
+
+    const creditWin = u.windows.find((w) => w.name === "积分");
+    assert.equal(creditWin.amount, 250);
+    assert.equal(creditWin.limit, 1500);
+    assert.ok(Math.abs(creditWin.used - (250 / 1500) * 100) < 0.01);
+    assert.match(creditWin.display, /1250 \/ 1500 积分 · 剩余 83\.3%/);
+
+    const sessionWin = u.windows.find((w) => w.name === "控制台会话");
+    assert.ok(sessionWin);
+    assert.equal(sessionWin.resetsAt, undefined);
     assert.ok(u.actions.find((a) => a.id === "sync_key"));
+  });
+
+  it("persists optional consoleToken in API-key method metadata via authorize()", async () => {
+    const expSec = Math.floor(Date.now() / 1000) + 7 * 86400;
+    const jwt = makeJwt(expSec);
+    const plugin = await ModelBestAuthPlugin({});
+    const apiMethod = plugin.auth.methods.find((m) => m.type === "api");
+    assert.equal(typeof apiMethod.authorize, "function");
+
+    const r1 = await apiMethod.authorize({ apiKey: "sk-live-abc", consoleToken: jwt });
+    assert.equal(r1.type, "success");
+    assert.equal(r1.key, "sk-live-abc");
+    assert.equal(r1.metadata.consoleToken, jwt);
+    assert.equal(r1.metadata.consoleExpires, expSec * 1000);
+
+    const r2 = await apiMethod.authorize({ apiKey: "sk-live-only", consoleToken: "" });
+    assert.equal(r2.type, "success");
+    assert.equal(r2.key, "sk-live-only");
+    assert.equal(r2.metadata, undefined);
+  });
+
+  it("avoids placement=top on plugin options (workaround for Magpie .top height:46px collision)", async () => {
+    const plugin = await ModelBestAuthPlugin({});
+    assert.ok(plugin.auth.options.length >= 2);
+    for (const opt of plugin.auth.options) {
+      assert.notEqual(opt.placement, "top", `option ${opt.key} must not set placement: "top"`);
+    }
   });
 
   it("masks phone, email, and username properly", () => {

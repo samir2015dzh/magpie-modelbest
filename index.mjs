@@ -19,7 +19,7 @@ const PROVIDER = "modelbest";
 const API = "https://api.modelbest.cn/v1";
 const CONSOLE = "https://platform.modelbest.cn/api";
 const CONSOLE_WEB = "https://platform.modelbest.cn/console";
-const UA = "magpie-modelbest/0.7.0";
+const UA = "magpie-modelbest/0.7.1";
 const LOGIN_TRIES = 6;
 const CHALLENGE_TTL_MS = 3 * 60 * 1000;
 const CONSOLE_WARN_MS = 48 * 60 * 60 * 1000;
@@ -803,30 +803,29 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
       provider: PROVIDER,
       // 提前 6 小时开始后台保活续期（免二验账号有充裕的指数退避重试窗口）
       refreshLead: REFRESH_LEAD_MS,
+      // 注意：不要给选项设 placement: "top"——当前 Magpie 前端会把 .plugin-options.top 命中顶栏 .top 的 height: 46px 规则导致多行选项溢出重叠
       options: [
         {
           key: "keep_inference_on_console_expiry",
           label: "控制台过期时保持推理在线",
           labels: { zh: "控制台过期时保持推理在线", en: "Keep API inference alive on console expiry" },
-          description: "开启后，7 天控制台会话过期（仅影响积分与签到）时不会中断永久 API Key 的对话推理，仅在用量卡片提示续期；关闭则将整个账号标为需要重新登录",
+          description: "7 天控制台会话过期（仅影响积分与签到）时不断开永久 API Key 推理，仅在用量卡片提示续期",
           descriptions: {
-            zh: "开启后，7 天控制台会话过期（仅影响积分与签到）时不会中断永久 API Key 的对话推理，仅在用量卡片提示续期；关闭则将整个账号标为需要重新登录",
-            en: "Keep routing inference via the permanent API key when the 7-day console session expires (only pausing balance/check-in); disable to mark the account signed out.",
+            zh: "7 天控制台会话过期（仅影响积分与签到）时不断开永久 API Key 推理，仅在用量卡片提示续期",
+            en: "Keep routing via the permanent API key when the 7-day console session expires (pausing credits/check-in only).",
           },
           default: true,
-          placement: "top",
         },
         {
           key: "skip_stepup_bg_refresh",
           label: "二验账号不后台自动试登",
           labels: { zh: "二验账号不后台自动试登", en: "Skip background refresh for 2FA accounts" },
-          description: "开启后，已知需要验证码的账号在 7 天到期前不再后台发登录请求，避免非预期时间收到验证码短信；到期后点「已登录账号重验（仅填验证码）」即可",
+          description: "已知需要验证码的账号到期前不再后台发登录请求，避免非预期时间收到短信；到期点快速重验即可",
           descriptions: {
-            zh: "开启后，已知需要验证码的账号在 7 天到期前不再后台发登录请求，避免非预期时间收到验证码短信；到期后点「已登录账号重验（仅填验证码）」即可",
-            en: "Skip background login attempts before expiry for accounts that previously required 2FA, avoiding unexpected SMS/email codes; renew via Re-verify Saved Account.",
+            zh: "已知需要验证码的账号到期前不再后台发登录请求，避免非预期时间收到短信；到期点快速重验即可",
+            en: "Skip background login attempts before expiry for 2FA accounts to avoid unexpected SMS/email codes.",
           },
           default: false,
-          placement: "top",
         },
       ],
       methods: [
@@ -979,15 +978,42 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
           prompts: [
             {
               type: "password",
+              key: "apiKey",
+              message: "ModelBest API key",
+              messages: { zh: "ModelBest API key", en: "ModelBest API key" },
+              placeholder: "sk-live-…",
+              validate(value) {
+                if (!String(value ?? "").trim()) return "请填入有效的 ModelBest API key";
+                return null;
+              },
+            },
+            {
+              type: "password",
               key: "consoleToken",
-              message: "控制台 token（可选，用于积分与签到）",
+              message: "控制台 token（可选，留空跳过；用于积分与签到）",
               messages: {
-                zh: "控制台 token（可选，用于积分与签到）",
-                en: "Console token (optional, for credits and daily check-in)",
+                zh: "控制台 token（可选，留空跳过；用于积分与签到）",
+                en: "Console token (optional, leave empty to skip; for credits and daily check-in)",
               },
               placeholder: "已登录网页 F12 里 localStorage.map_token",
             },
           ],
+          // Magpie 的 plainAnswers() 不会自动保存 password 类型问题，必须由 authorize 显式写进 result.metadata；
+          // 同时具备 password prompt + authorize 时宿主会置 keyAsked=true，不重复弹第二个 API key 框。
+          async authorize(inputs) {
+            const key = String(inputs?.apiKey ?? "").trim();
+            if (!key) return { type: "failed", error: "请填入有效的 ModelBest API key" };
+            const consoleToken = String(inputs?.consoleToken ?? "").trim();
+            const consoleExpires = consoleToken ? tokenExp(consoleToken) : 0;
+            const res = {
+              type: "success",
+              key,
+              ...(consoleToken
+                ? { metadata: { consoleToken, ...(consoleExpires ? { consoleExpires } : {}) } }
+                : {}),
+            };
+            return res;
+          },
         },
       ],
 
@@ -1080,24 +1106,30 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
           apiKey: key,
           async fetch(url, init = {}) {
             const headers = new Headers(init.headers);
-            // 多协议直通 Anthropic Messages 时兜底补齐 anthropic-version
-            if (String(url).includes("/messages") && headers.has("x-api-key") && !headers.has("anthropic-version")) {
-              headers.set("anthropic-version", "2023-06-01");
+            const currentKey = headers.get("x-api-key")
+              || String(headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
+              || key;
+            // 多协议直通 Anthropic Messages 时：routedModel 保留基础 npm 仅注了 Bearer，
+            // 这里同步补齐 x-api-key 与 anthropic-version，确保网关直通稳妥
+            if (String(url).includes("/messages")) {
+              if (!headers.has("x-api-key") && currentKey) headers.set("x-api-key", currentKey);
+              if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
             }
             const res = await fetch(url, { ...init, headers });
             if (res.status !== 401) return res;
 
             // 推理拿到真 401（例如 API Key 在网页被轮换或删除）：尝试用有效控制台会话静默换新 Key 重试一次
             const latest = await getAuth().catch(() => auth);
-            const failedKey = headers.get("x-api-key")
-              || String(headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
-              || apiKeyOf(latest);
+            const failedKey = currentKey || apiKeyOf(latest);
             const freshKey = await healApiKey(latest, failedKey, init.signal);
             if (freshKey) {
               res.body?.cancel?.().catch(() => {});
               const retryHeaders = new Headers(headers);
               if (retryHeaders.has("x-api-key")) retryHeaders.set("x-api-key", freshKey);
-              else retryHeaders.set("authorization", `Bearer ${freshKey}`);
+              if (retryHeaders.has("authorization")) retryHeaders.set("authorization", `Bearer ${freshKey}`);
+              if (!retryHeaders.has("x-api-key") && !retryHeaders.has("authorization")) {
+                retryHeaders.set("authorization", `Bearer ${freshKey}`);
+              }
               return fetch(url, { ...init, headers: retryHeaders });
             }
 
@@ -1114,6 +1146,8 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
         if (!token) {
           return {
             plan: "积分",
+            user: auth?.accountId || undefined,
+            signIn: "kept",
             error: "还没登录控制台：积分与签到读不到（对话推理不受影响）",
             windows: [],
             ...(cardActionsFor(false) ? { actions: cardActionsFor(false) } : {}),
@@ -1136,6 +1170,7 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
             return {
               plan: "积分",
               user: auth?.accountId || undefined,
+              signIn: "kept",
               error: "控制台 7 天会话已过期（对话推理仍正常在线）· 点「已登录账号重验（仅填验证码）」恢复积分与签到",
               windows: [
                 { name: "控制台会话", display: "已过期 · 对话推理正常，积分与签到已暂停", aside: true },
@@ -1162,10 +1197,15 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
           if (!soonest || at < soonest.at) soonest = { at, amount: Number(p.remaining_amount) };
         }
 
+        // 注意：Magpie 窗口的 amount 与 used 均表示「已用量」（不是剩余量），
+        // 传入 spent / usedPct 才能让进度条与网关路由都准确反映真实余量。
         const window = { name: "积分", unit: "积分" };
         if (total > 0) {
+          const spent = Math.max(0, total - left);
+          const usedPct = Math.min(100, Math.max(0, (spent / total) * 100));
           Object.assign(window, {
-            amount: left,
+            used: usedPct,
+            amount: spent,
             limit: total,
             display: `${left} / ${total} 积分 · 剩余 ${((left / total) * 100).toFixed(1)}%`,
           });
@@ -1182,21 +1222,20 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
           { name: "每日签到", display: claimed ? "今日已签到" : `今日未签到（+${daily}）`, aside: true },
         ];
 
-        // 控制台 7 天会话临近到期（< 48h）时给出温和提醒，方便提前一键重验
+        // 控制台 7 天会话临近到期（< 48h）时给出温和文本提醒（不设 resetsAt，避免宿主渲染成「重置于」）
         const exp = consoleExpiresOf(auth, token);
         const leftMs = exp > 0 ? exp - Date.now() : 0;
         if (leftMs > 0 && leftMs <= CONSOLE_WARN_MS) {
           windows.push({
             name: "控制台会话",
             display: `${expiryHint(exp)}（可点「已登录账号重验」免账密续期）`,
-            resetsAt: new Date(exp).toISOString(),
             aside: true,
           });
         }
 
         return {
           plan: "积分",
-          user: me?.username || undefined,
+          user: me?.username || auth?.accountId || undefined,
           balance: `${balance} 积分`,
           windows,
           ...(cardActionsFor(true) ? { actions: cardActionsFor(true) } : {}),
@@ -1216,7 +1255,15 @@ export const ModelBestAuthPlugin = async ({ client, directory, magpie } = {}) =>
           const token = consoleTokenOf(auth);
           if (!token) throw new Error("未登录控制台，无法同步 API Key");
           const curKey = apiKeyOf(auth);
-          const freshKey = await apiKeyFrom(token, signal);
+          let freshKey;
+          try {
+            freshKey = await apiKeyFrom(token, signal);
+          } catch (e) {
+            if (e?.signIn === "expired" && shouldKeepInference(auth)) {
+              throw new Error("控制台 7 天会话已过期，请先点「已登录账号重验（仅填验证码）」后再同步 API Key");
+            }
+            throw e;
+          }
           if (freshKey === curKey) return { message: "当前 API Key 已是最新，无需更新" };
           const nextAuth = withUpdatedApiKey(auth, freshKey);
           if (nextAuth) {
